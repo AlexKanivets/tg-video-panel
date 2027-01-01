@@ -16,9 +16,10 @@ Telegram Video Panel — панель для пакетного скачиван
 
 # Версия панели (семантическая: исправления → 1.0.1, новые возможности → 1.1.0, несовместимые изменения → 2.0.0).
 # Меняется при каждом изменении кода; что изменилось — в CHANGELOG.md.
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 
 import asyncio
+import base64
 import io
 import sqlite3
 import tempfile
@@ -51,7 +52,8 @@ from starlette.responses import (FileResponse, HTMLResponse, JSONResponse, Redir
 from starlette.routing import Route
 from telethon import TelegramClient, errors
 from telethon.tl.functions.messages import SearchRequest
-from telethon.tl.types import InputMessagesFilterVideo
+from telethon.tl.types import InputMessagesFilterVideo, PhotoStrippedSize
+from telethon.utils import stripped_photo_to_jpg
 
 BASE = Path(__file__).resolve().parent
 SERVER = os.environ.get("TVP_SERVER") == "1"
@@ -453,8 +455,8 @@ async def convert_to_size(src: Path, tmp_out: Path, limit: int, max_side: int, a
         v = max(plan["floor"], v * limit * SIZE_MARGIN / size * 0.97)  # промахнулись — ещё раз, с меньшим битрейтом
 
 
-async def convert(src: Path, dst: Path, quality: str, limit: int, act: dict):
-    """Сжатие до выбранного качества и/или до размера limit байт (0 — без предела)."""
+async def convert(src: Path, dst: Path, quality: str, limit: int, act: dict, keep=False):
+    """Сжатие до выбранного качества и/или до размера limit байт (0 — без предела). keep — исходник не удалять."""
     tmp_out = dst.with_name(dst.stem + ".conv.mp4")
     act.update(done=0, total=0, speed=0, phase="ждёт очереди на сжатие…")
     try:
@@ -477,7 +479,8 @@ async def convert(src: Path, dst: Path, quality: str, limit: int, act: dict):
         tmp_out.unlink(missing_ok=True)
         raise RuntimeError("после сжатия файл не стал меньше")
     tmp_out.replace(dst)
-    src.unlink(missing_ok=True)
+    if not keep and src != dst:
+        src.unlink(missing_ok=True)
 
 
 
@@ -882,6 +885,8 @@ async def run_job(j):
             await ya_stage(j, Path(j["path"]))
         elif j["kind"] == "restore":
             await run_restore(j)
+        elif j["kind"] == "compress":
+            await run_compress(j)
         j["status"] = "done"
     except asyncio.CancelledError:
         if jobs_state["shutdown"]:
@@ -935,10 +940,14 @@ async def run_download(j):
     notes = (j.get("dl") or {}).get("notes") or []  # задание продолжается после перезапуска — замечания сохраняем
     dl = j["dl"] = fresh_dl()
     dl["notes"] = notes
-    dl["total"] = await count_videos(c, entity, date_from, date_to)
+    ids = p.get("ids") or []  # выбранные вручную видео; пусто — все за период
+    dl["total"] = len(ids) or await count_videos(c, entity, date_from, date_to)
     period = (f"с {date_from.astimezone(tz):%d.%m.%Y}" if date_from else "с начала") + \
              f" по {date_to.astimezone(tz):%d.%m.%Y %H:%M}"
-    jlog(j, f"Группа «{p.get('chat_name')}», период {period}: найдено видео: {dl['total']}")
+    if ids:
+        jlog(j, f"Группа «{p.get('chat_name')}», выбрано видео: {len(ids)}")
+    else:
+        jlog(j, f"Группа «{p.get('chat_name')}», период {period}: найдено видео: {dl['total']}")
     jlog(j, f"Папка: {folder}")
     idx = load_index(folder)
     in_archive = set((load_archive(folder).get("files") or {}))
@@ -956,25 +965,28 @@ async def run_download(j):
         ya_task = asyncio.create_task(ya_stage(j, folder, ya_q, ctx, chat_id))
         jlog(j, "Яндекс Диск: каждое видео загружается сразу после скачивания")
 
-    taken, tasks, first = set(), set(), None
+    taken, tasks, first, last = set(), set(), None, None
     try:
         try:
-            if oldest_first:
+            if ids:
+                it = picked_messages(c, entity, sorted(ids, reverse=not oldest_first), j)
+            elif oldest_first:
                 bid = await last_id_before(c, entity, date_from) if date_from else None
                 it = c.iter_messages(entity, filter=VIDEO, reverse=True, min_id=bid or 0)
             else:
                 it = c.iter_messages(entity, filter=VIDEO, offset_date=date_to)
             async for msg in it:
-                if date_from and msg.date < date_from:
+                if not ids and date_from and msg.date < date_from:
                     if oldest_first:
                         continue
                     break
-                if msg.date >= date_to:
+                if not ids and msg.date >= date_to:
                     if oldest_first:
                         break
                     continue
                 dl["index"] += 1
                 first = msg.date if first is None else min(first, msg.date)
+                last = msg.date if last is None else max(last, msg.date)
                 key = f"{chat_id}:{msg.id}"
                 have = idx.get(key)
                 if have and ((folder / have).exists() or have in in_archive):
@@ -995,6 +1007,8 @@ async def run_download(j):
             ctx["ok"] = dl["errors"] == 0
         finally:
             await cancel_all(tasks)
+            if ids:  # выбраны отдельные видео — период папки по ним, а не по датам в форме
+                date_from, date_to = first, last and last + timedelta(seconds=1)
             if (date_from or first) and date_to:
                 try:
                     update_period(folder, date_from or first, min(date_to, datetime.now(timezone.utc)), tz)
@@ -1009,6 +1023,20 @@ async def run_download(j):
             ya_task.cancel()
             await asyncio.gather(ya_task, return_exceptions=True)
         raise
+
+
+async def picked_messages(c, entity, ids, j):
+    """Сообщения с выбранными видео в заданном порядке; удалённые из группы считаются ошибками."""
+    for i in range(0, len(ids), 100):
+        part = ids[i:i + 100]
+        got = await c.get_messages(entity, ids=part)
+        for mid, m in zip(part, got):
+            if m is not None and getattr(m, "video", None):
+                yield m
+            else:
+                j["dl"]["index"] += 1
+                j["dl"]["errors"] += 1
+                jlog(j, f"✗ сообщение {mid}: видео больше нет в группе")
 
 
 async def dl_one(c, j, msg, path, key, folder, idx, quality, ext, tz, convert_to, limit, ya_q, taken):
@@ -1097,6 +1125,67 @@ async def dl_one(c, j, msg, path, key, folder, idx, quality, ext, tz, convert_to
         if Path(tmp) != path:
             Path(tmp).unlink(missing_ok=True)
         mark()
+
+
+# --- сжатие уже скачанных видео ---
+
+COPY_RE = re.compile(r" \(до [\d.]+ МБ\)( \(\d+\))?$")  # имя сжатой копии: «имя (до 100 МБ).mp4»
+
+
+async def run_compress(j):
+    """Сжимает видео папки на сервере до max_mb: выбранные (names) или все, что больше предела."""
+    p, folder = j["params"], Path(j["path"])
+    limit, keep = int(p["max_mb"] * MB), bool(p.get("keep", True))
+    names = p.get("names") or []
+    made = j.setdefault("made", [])  # уже обработанные — чтобы не начинать заново после перезапуска службы
+    notes = (j.get("dl") or {}).get("notes") or []
+    d = j["dl"] = fresh_dl()
+    d["notes"] = notes
+    files = [f for f in local_videos(folder) if (f.name in names if names else not COPY_RE.search(f.stem))]
+    d["total"] = len(files)
+    jlog(j, f"Сжатие до {human(limit)}, видео: {len(files)}; " +
+            ("оригиналы остаются" if keep else "оригиналы заменяются сжатыми"))
+    for f in files:
+        d["index"] += 1
+        was = f.stat().st_size
+        copy = folder / f"{f.stem} (до {p['max_mb']:g} МБ).mp4"
+        if f.name in made or was <= limit or (keep and copy.exists()):
+            d["skipped"] += 1
+            if f.name not in made:
+                jlog(j, f"• {f.name} ({human(was)}): " + ("уже не больше предела" if was <= limit else "сжатая копия уже есть"))
+            continue
+        act = d["active"][f.name] = {"done": 0, "total": 0, "speed": 0, "phase": "convert"}
+        try:
+            if disk_free() < min(was, limit) * 1.1:
+                raise RuntimeError("на сервере мало свободного места")
+            if keep:
+                dst = copy
+            else:
+                dst = f if f.suffix.lower() == ".mp4" else unique_path(folder, f.stem + ".mp4", set())
+            await convert(f, dst, "original", limit, act, keep=keep)
+            size = dst.stat().st_size
+            if not keep and dst != f:  # имя изменилось — иначе при докачке видео скачалось бы заново
+                idx = load_index(folder)
+                save_index(folder, {k: dst.name if v == f.name else v for k, v in idx.items()})
+            made += [f.name, dst.name]
+            d["downloaded"] += 1
+            d["compressed"] += 1
+            d["bytes"] += size
+            jlog(j, f"🗜 {dst.name}: было {human(was)}, стало {human(size)}")
+            if size > limit:
+                d["notes"].append({"name": dst.name, "size": size, "was": was, "limit": limit, "failed": False})
+                jlog(j, f"⚠ {dst.name}: сжато максимально, файл весит {human(size)} — "
+                        f"до {human(limit)} уменьшить не получилось")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            d["errors"] += 1
+            d["notes"].append({"name": f.name, "size": was, "was": was, "limit": limit, "failed": True})
+            jlog(j, f"✗ {f.name}: не удалось сжать ({e}), оригинал не изменён")
+        finally:
+            d["active"].pop(f.name, None)
+            mark()
+    jlog(j, f"Готово. Сжато: {d['compressed']}, пропущено: {d['skipped']}, ошибок: {d['errors']}")
 
 
 # --- Яндекс Диск: загрузка папки, проверка, ссылка, архив ---
@@ -1644,6 +1733,100 @@ async def count(request: Request):
     return ok({"total": total})
 
 
+VIDEOS_PAGE = 100
+MAX_PICKED = 5000
+
+
+def video_preview(msg):
+    """Крошечное размытое превью, которое Telegram присылает прямо в сообщении, — без лишних запросов."""
+    for t in getattr(msg.video, "thumbs", None) or []:
+        if isinstance(t, PhotoStrippedSize):
+            try:
+                return "data:image/jpeg;base64," + base64.b64encode(stripped_photo_to_jpg(t.bytes)).decode()
+            except Exception:
+                return None
+    return None
+
+
+async def videos(request: Request):
+    """Список видео за период для выбора вручную: новые сверху, страницами по VIDEOS_PAGE."""
+    chat_id = chat_id_of(request.path_params["chat_id"])
+    c = await need_auth()
+    entity = await get_entity(c, chat_id)
+    q = request.query_params
+    d_from, d_to = parse_date(q.get("from")), parse_date(q.get("to"))
+    try:
+        before, tz_min = int(q.get("before") or 0), -max(-840, min(840, int(q.get("tz_offset") or 0)))
+    except ValueError:
+        raise HTTPException(400, "Неверный параметр")
+    tz = timezone(timedelta(minutes=tz_min))
+    folder = resolve_folder(q.get("folder", ""), getattr(entity, "title", None) or str(chat_id), tz)
+    idx = load_index(folder)
+    archived = load_archive(folder).get("files") or {}
+    out, more = [], False
+    try:
+        it = (c.iter_messages(entity, filter=VIDEO, offset_id=before) if before
+              else c.iter_messages(entity, filter=VIDEO, offset_date=d_to))
+        async for m in it:
+            if d_to and m.date >= d_to:
+                continue
+            if d_from and m.date < d_from:
+                break
+            if len(out) == VIDEOS_PAGE:
+                more = True
+                break
+            have = idx.get(f"{chat_id}:{m.id}")
+            out.append({"id": m.id, "name": original_name(m, tz), "date": m.date.isoformat(),
+                        "size": (m.file.size if m.file else 0) or 0, "duration": (m.file.duration if m.file else 0) or 0,
+                        "text": (m.message or "")[:120], "thumb": video_preview(m),
+                        "have": bool(have and (have in archived or (folder / have).exists()))})
+    except Exception as e:
+        raise HTTPException(400, f"Не удалось получить список видео: {str(e) or type(e).__name__}")
+    return ok({"videos": out, "more": more})
+
+
+def parse_max_mb(v) -> float:
+    try:
+        max_mb = round(float(str(v or 0).replace(",", ".").strip() or 0), 2)
+    except ValueError:
+        raise HTTPException(400, "Размер для сжатия укажите числом, в мегабайтах")
+    if max_mb and not 1 <= max_mb <= MAX_MB_LIMIT:
+        raise HTTPException(400, f"Размер для сжатия — от 1 до {MAX_MB_LIMIT} МБ")
+    if max_mb and not has_ffmpeg():
+        raise HTTPException(400, "Для сжатия нужен ffmpeg — он не найден")
+    return max_mb
+
+
+def parse_ids(v) -> list:
+    """Номера выбранных сообщений; None — скачивать все за период."""
+    if v is None:
+        return []
+    if not isinstance(v, list) or not all(type(x) is int and x > 0 for x in v):
+        raise HTTPException(400, "Неверный список видео")
+    if not v:
+        raise HTTPException(400, "Не выбрано ни одного видео")
+    if len(v) > MAX_PICKED:
+        raise HTTPException(400, f"За один раз можно выбрать не больше {MAX_PICKED} видео")
+    return sorted(set(v))
+
+
+async def compress_start(request: Request):
+    b = await body(request)
+    p = server_folder(b.get("folder"))
+    max_mb = parse_max_mb(b.get("max_mb"))
+    if not max_mb:
+        raise HTTPException(400, "Укажите, до скольких мегабайт сжать")
+    name = b.get("name")
+    vids = {f.name: f.stat().st_size for f in local_videos(p)}
+    if name is not None and name not in vids:
+        raise HTTPException(404, "Видео не найдено")
+    todo = [n for n, sz in vids.items() if sz > max_mb * MB and (n == name if name is not None else not COPY_RE.search(Path(n).stem))]
+    if not todo:
+        raise HTTPException(400, f"{'Видео' if name is not None else 'Все видео в папке'} уже не больше {max_mb:g} МБ — сжимать нечего")
+    j = new_job("compress", p, max_mb=max_mb, keep=bool(b.get("keep", True)), names=[name] if name is not None else [])
+    return ok({"id": j["id"], "count": len(todo)})
+
+
 async def start(request: Request):
     """Создаёт задание на скачивание; оно встаёт в очередь и запускается планировщиком."""
     b = await body(request)
@@ -1653,14 +1836,8 @@ async def start(request: Request):
     ext = str(b.get("ext", "original"))
     if ext != "original" and ext not in EXT_CHOICES:
         raise HTTPException(400, "Неизвестное расширение")
-    try:
-        max_mb = round(float(str(b.get("max_mb") or 0).replace(",", ".").strip() or 0), 2)
-    except ValueError:
-        raise HTTPException(400, "Размер для сжатия укажите числом, в мегабайтах")
-    if max_mb and not 1 <= max_mb <= MAX_MB_LIMIT:
-        raise HTTPException(400, f"Размер для сжатия — от 1 до {MAX_MB_LIMIT} МБ")
-    if max_mb and not has_ffmpeg():
-        raise HTTPException(400, "Для сжатия нужен ffmpeg — он не найден")
+    max_mb = parse_max_mb(b.get("max_mb"))
+    ids = parse_ids(b.get("ids"))
     if quality != "original":
         ext = ".mp4"  # после сжатия ffmpeg всегда получается mp4
     date_from, date_to = parse_date(b.get("date_from")), parse_date(b.get("date_to"))
@@ -1680,7 +1857,7 @@ async def start(request: Request):
         folder.mkdir(parents=True, exist_ok=True)
     except Exception as e:
         raise HTTPException(400, f"Не удалось создать папку: {e}")
-    j = new_job("download", folder, chat_id=chat_id, chat_name=name, quality=quality, ext=ext, max_mb=max_mb,
+    j = new_job("download", folder, chat_id=chat_id, chat_name=name, quality=quality, ext=ext, max_mb=max_mb, ids=ids,
                 oldest_first=bool(b.get("oldest_first", True)), tz=tz_min,
                 date_from=date_from.isoformat() if date_from else None,
                 date_to=(date_to or datetime.now(timezone.utc)).isoformat(), ya=ya_auto_enabled())
@@ -2583,7 +2760,9 @@ routes = [
     Route("/api/logout", tg_logout, methods=["POST"]),
     Route("/api/dialogs", dialogs),
     Route("/api/count/{chat_id}", count),
+    Route("/api/videos/{chat_id}", videos),
     Route("/api/start", start, methods=["POST"]),
+    Route("/api/compress", compress_start, methods=["POST"]),
     Route("/api/jobs", jobs_list),
     Route("/api/job", legacy_poll),
     Route("/api/ya/job", legacy_poll),
@@ -2657,6 +2836,13 @@ main{max-width:1100px;margin:0 auto;padding:20px 16px;display:grid;gap:18px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;min-width:0}
 .card h2{margin:0 0 4px;font-size:16px}
 .spacewarn{background:#fef3c7;color:#78350f;border:1px solid #f59e0b;border-radius:10px;padding:10px 14px;font-size:14px}
+.item.vrow{justify-content:flex-start;align-items:center;gap:12px;margin:0;color:var(--text)}
+.vrow input{width:auto;margin:0;flex:none}
+.vrow img,.vrow .noimg{width:52px;height:52px;object-fit:cover;border-radius:8px;background:var(--input);flex:none}
+.vrow .vt{flex:1;min-width:0}
+.vrow .vt b{display:block;font-weight:500;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vrow .vt>span{display:block;font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#pickModal .modal-box{width:min(640px,100%)}
 .jnotes{margin-top:10px;max-height:180px;overflow:auto;overflow-wrap:anywhere}
 .spacewarn a{color:inherit;font-weight:600}
 @media (prefers-color-scheme: dark){.spacewarn{background:#3b2a07;color:#fde68a;border-color:#b45309}}
@@ -2935,6 +3121,12 @@ PAGE = r"""<!doctype html>
         <div><label>Период: с даты</label><input type="date" id="dateFrom"></div>
         <div><label>по дату (пусто — по сегодня)</label><input type="date" id="dateTo"></div>
       </div>
+      <div class="row" style="align-items:end">
+        <div><label for="pickMode">Какие видео</label>
+          <select id="pickMode" disabled><option value="all">Все за период</option><option value="pick">Выбранные вручную</option></select></div>
+        <div class="fit hidden" id="pickEditWrap"><button type="button" id="pickEdit">Изменить выбор</button></div>
+      </div>
+      <div class="muted hidden" id="pickInfo" style="font-size:13px;margin-top:6px"></div>
       <div class="row">
         <div>
           <label>Качество</label>
@@ -3184,6 +3376,40 @@ PAGE = r"""<!doctype html>
     <div style="margin-top:14px;text-align:right"><button type="button" id="shareClose">Закрыть</button></div>
   </div>
 </div>
+<div class="modal hidden" id="pickModal" role="dialog" aria-modal="true" aria-labelledby="pickTitle">
+  <div class="modal-box">
+    <h2 id="pickTitle" style="margin:0 0 4px;font-size:16px">Выберите видео</h2>
+    <p class="hint" id="pickWhat" style="margin:0 0 10px"></p>
+    <input id="pickSearch" placeholder="Поиск по имени и подписи…" autocomplete="off">
+    <div class="list" id="pickList"></div>
+    <div class="err" id="pickErr"></div>
+    <div class="row" style="margin-top:12px;align-items:center">
+      <div class="fit"><button type="button" id="pickAll">Выбрать показанные</button></div>
+      <div class="fit"><button type="button" id="pickNone">Снять всё</button></div>
+      <div class="fit"><button type="button" id="pickMore" class="hidden">Показать ещё</button></div>
+    </div>
+    <div class="row" style="margin-top:12px;align-items:center">
+      <div class="muted" id="pickSum" style="font-size:14px"></div>
+      <div class="fit"><button type="button" id="pickCancel">Отмена</button></div>
+      <div class="fit"><button type="button" class="primary" id="pickOk">Готово</button></div>
+    </div>
+  </div>
+</div>
+<div class="modal hidden" id="compModal" role="dialog" aria-modal="true" aria-labelledby="compTitle">
+  <form class="modal-box" id="compForm" novalidate>
+    <h2 id="compTitle" style="margin:0 0 4px;font-size:16px">Сжать видео</h2>
+    <p class="hint" id="compWhat" style="margin:0 0 4px"></p>
+    <label for="compMb">Сжать до, МБ</label>
+    <input type="number" id="compMb" min="1" max="100000" step="any" inputmode="decimal" required>
+    <label class="check"><input type="checkbox" id="compKeep" checked> Оставить оригинал, сжатое видео сохранить рядом</label>
+    <div class="muted" id="compHint" style="font-size:13px;margin-top:8px"></div>
+    <div class="err" id="compErr"></div>
+    <div style="margin-top:14px;text-align:right">
+      <button type="button" id="compCancel">Отмена</button>
+      <button class="primary" type="submit">Сжать</button>
+    </div>
+  </form>
+</div>
 <div class="toast hidden" id="toast" role="status"></div>
 
 <script>
@@ -3210,6 +3436,7 @@ const ICON = {
   share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4"/><path d="m15.4 6.5-6.8 4"/>',
   edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
   send: '<path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/>',
+  compress: '<path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="m14 10 7-7"/><path d="m3 21 7-7"/>',
   link: '<path d="M10 13a5 5 0 0 0 7.07 0l3-3a5 5 0 0 0-7.07-7.07l-1 1"/><path d="M14 11a5 5 0 0 0-7.07 0l-3 3a5 5 0 0 0 7.07 7.07l1-1"/>',
 };
 // своё окно подтверждения: системный confirm() во встроенных браузерах (Telegram, ярлык на iPhone)
@@ -3353,8 +3580,10 @@ $('#search').oninput = renderDialogs;
 $('#reloadBtn').onclick = loadDialogs;
 $('#dlgList').onclick = e => {
   const it = e.target.closest('.item[data-id]'); if(!it) return;
+  const same = selected && String(selected.id) === it.dataset.id;
   selected = dialogs.find(d => String(d.id) === it.dataset.id);
   renderDialogs();
+  same ? renderPick() : resetPick();
   recount();
 };
 let countSeq = 0;
@@ -3380,8 +3609,71 @@ async function recount(){
     $('#chosen').innerHTML = `<b>${esc(selected.name)}</b> <span style="color:var(--err)">${esc(err.message)}</span>`;
   }
 }
-$('#dateFrom').onchange = recount;
-$('#dateTo').onchange = recount;
+$('#dateFrom').onchange = $('#dateTo').onchange = () => { resetPick(); recount(); };
+
+// ---------- выбор отдельных видео ----------
+let picked = new Map(), draft = new Map(), pickVideos = [], pickMoreLeft = false, pickSeq = 0;
+const sumSize = m => [...m.values()].reduce((a, b) => a + b, 0);
+function pickLabel(m){ return m.size + ' видео · ' + human(sumSize(m)); }
+function renderPick(){
+  const on = picked.size > 0;
+  $('#pickMode').value = on ? 'pick' : 'all';
+  $('#pickMode').disabled = !selected;
+  show($('#pickEditWrap'), on); show($('#pickInfo'), on);
+  $('#pickInfo').textContent = on ? 'Выбрано: ' + pickLabel(picked) + '. Скачаются только они.' : '';
+  $('#startBtn').textContent = on ? `Скачать выбранные (${picked.size})` : 'Начать скачивание';
+}
+// другая группа или период — прежний выбор уже не подходит
+function resetPick(){ if(picked.size) toast('Выбор видео сброшен: изменилась группа или период'); picked = new Map(); renderPick(); }
+function pickShown(){
+  const q = $('#pickSearch').value.trim().toLowerCase();
+  return pickVideos.filter(v => !q || (v.name + ' ' + v.text).toLowerCase().includes(q));
+}
+function renderPickSum(){ $('#pickSum').textContent = draft.size ? 'Выбрано: ' + pickLabel(draft) : 'Ничего не выбрано'; $('#pickOk').disabled = !draft.size; }
+function renderPickList(){
+  const list = pickShown();
+  $('#pickList').innerHTML = list.map(v => `<label class="item vrow"><input type="checkbox" data-v="${v.id}" ${draft.has(v.id) ? 'checked' : ''} ${v.have ? 'disabled' : ''}>
+    ${v.thumb ? `<img src="${esc(v.thumb)}" alt="">` : '<span class="noimg"></span>'}
+    <span class="vt"><b title="${esc(v.name)}">${esc(v.name)}</b><span>${new Date(v.date).toLocaleString([], {dateStyle:'short', timeStyle:'short'})} · ${human(v.size)}${v.duration ? ' · ' + dur(v.duration) : ''}${v.have ? ' · <span class="ok">уже скачано</span>' : ''}</span>${v.text ? `<span>${esc(v.text)}</span>` : ''}</span></label>`).join('')
+    || `<div class="item muted">${pickVideos.length ? 'Ничего не найдено' : 'За этот период видео нет'}</div>`;
+  show($('#pickMore'), pickMoreLeft);
+  renderPickSum();
+}
+async function loadPick(more){
+  const seq = ++pickSeq, p = period(), qs = new URLSearchParams({folder: $('#folder').value, tz_offset: new Date().getTimezoneOffset()});
+  if(p.date_from) qs.set('from', p.date_from); if(p.date_to) qs.set('to', p.date_to);
+  if(more && pickVideos.length) qs.set('before', pickVideos[pickVideos.length - 1].id);
+  if(!more){ pickVideos = []; pickMoreLeft = false; show($('#pickMore'), false);
+    $('#pickList').innerHTML = '<div class="loader sm"><div class="spinner"></div><span>Загружаю список видео…</span></div>'; }
+  $('#pickErr').textContent = ''; $('#pickMore').disabled = true;
+  try{
+    const r = await api('/api/videos/' + selected.id + '?' + qs);
+    if(seq !== pickSeq) return;
+    pickVideos = pickVideos.concat(r.videos); pickMoreLeft = r.more; renderPickList();
+  }catch(e){ if(seq === pickSeq){ $('#pickErr').textContent = e.message; if(!more) $('#pickList').innerHTML = ''; } }
+  finally{ if(seq === pickSeq) $('#pickMore').disabled = false; }
+}
+function openPick(){
+  const p = period();
+  if(p.date_from && p.date_to && p.date_from >= p.date_to){ toast('Дата «с» должна быть раньше даты «по»'); renderPick(); return; }
+  draft = new Map(picked); $('#pickSearch').value = '';
+  $('#pickWhat').textContent = `«${selected.name}», ${p.date_from || p.date_to ? 'за выбранный период' : 'за всё время'}. Новые сверху.`;
+  renderPickSum(); show($('#pickModal')); loadPick(false);
+}
+function closePick(){ pickSeq++; show($('#pickModal'), false); renderPick(); }
+$('#pickMode').onchange = () => { if($('#pickMode').value === 'pick') openPick(); else { picked = new Map(); renderPick(); } };
+$('#pickEdit').onclick = openPick;
+$('#pickSearch').oninput = renderPickList;
+$('#pickMore').onclick = () => loadPick(true);
+$('#pickList').onchange = e => {
+  const id = +e.target.dataset.v, v = pickVideos.find(x => x.id === id); if(!v) return;
+  e.target.checked ? draft.set(id, v.size) : draft.delete(id); renderPickSum();
+};
+$('#pickAll').onclick = () => { pickShown().forEach(v => { if(!v.have) draft.set(v.id, v.size); }); renderPickList(); };
+$('#pickNone').onclick = () => { draft.clear(); renderPickList(); };
+$('#pickCancel').onclick = closePick;
+$('#pickModal').onclick = e => { if(e.target === $('#pickModal')) closePick(); };
+$('#pickOk').onclick = () => { picked = draft; closePick(); };
 
 $('#folder').onchange = () => store('folder', $('#folder').value);
 // поле «Подпапка» с выпадающим списком: «Не задано» + существующие папки сервера, можно вписать своё имя
@@ -3452,7 +3744,7 @@ $('#startBtn').onclick = async () => {
   $('#startErr').textContent='';
   if(!$('#maxMb').checkValidity()){ $('#startErr').textContent = 'Размер для сжатия — число от 1 до 100000 МБ (или оставьте поле пустым)'; return; }
   try{
-    await api('/api/start', {max_mb: $('#maxMb').value, chat_id: selected.id, folder: $('#folder').value, quality: $('#quality').value,
+    await api('/api/start', {max_mb: $('#maxMb').value, ids: picked.size ? [...picked.keys()] : null, chat_id: selected.id, folder: $('#folder').value, quality: $('#quality').value,
       ext: $('#ext').value, oldest_first: $('#order').value==='old', tz_offset: new Date().getTimezoneOffset(),
       date_from: period().date_from, date_to: period().date_to});
     toast('Задание добавлено' + (JOBS.some(j => j.status === 'running') ? ' в очередь' : ''));
@@ -3484,6 +3776,7 @@ async function loadFiles(){
         ${g.archived && g.archived.link ? ibtn('copy', 'Скопировать ссылку на Диск', `data-copy="${esc(g.archived.link)}"`) : ''}
         ${g.archived && YA.connected ? ibtn('send', 'Отправить ссылку в чат', `data-send="${esc(g.name)}"`) : ''}
         ${g.name !== '(корень)' && g.files.length && YA.connected ? ibtn('cloud', 'Загрузить на Яндекс Диск' + autoSendNote(), `data-ya="${esc(g.name)}"`) : ''}
+        ${g.name !== '(корень)' && g.files.length && S.ffmpeg ? ibtn('compress', 'Сжать все видео папки до нужного размера', `data-comp="${esc(g.name)}"`) : ''}
         ${g.name !== '(корень)' ? ibtn('share', 'Ссылка для просмотра без пароля', `data-share="${esc(g.name)}"`) : ''}
         ${g.name !== '(корень)' ? ibtn('edit', 'Переименовать папку', `data-rename="${esc(g.name)}"`) : ''}
         ${g.name !== '(корень)' ? ibtn('trash', g.archived ? 'Убрать папку из списка' : 'Удалить папку', `data-del="${esc(g.name)}" data-what="${g.archived
@@ -3494,6 +3787,7 @@ async function loadFiles(){
         <span class="icons">
         ${ibtn('play', 'Смотреть', `href="${fileUrl(f.path)}?inline=1" target="_blank" rel="noopener"`, 'a')}
         ${ibtn('download', 'Скачать', `href="${fileUrl(f.path)}"`, 'a')}
+        ${g.name !== '(корень)' && S.ffmpeg ? ibtn('compress', 'Сжать до нужного размера', `data-comp="${esc(g.name)}" data-file="${esc(f.name)}" data-size="${f.size}"`) : ''}
         ${ibtn('trash', 'Удалить', `data-del="${esc(f.path)}" data-what="${esc(f.name)}"`)}
         </span></div>`).join('') || (g.archived ? '' : '<div class="frow muted">Нет видео</div>')}
       ${!g.files.length && g.archived ? '<div class="frow muted">Видео на Яндекс Диске. Чтобы вернуть их на сервер — значок «Восстановить».</div>' : ''}
@@ -3511,10 +3805,39 @@ $('#filesList').onclick = async e => {
     try{ await api('/api/ya/upload', {folder: y.dataset.ya}); toast('Задание на загрузку добавлено'); pollJobs(); }catch(err){ toast(err.message); }
     return;
   }
+  const cm = e.target.closest('button[data-comp]');
+  if(cm){ e.preventDefault(); openComp(cm.dataset.comp, cm.dataset.file, +cm.dataset.size); return; }
   const b = e.target.closest('button[data-del]'); if(!b) return;
   e.preventDefault();
   if(!await askConfirm('Удалить ' + b.dataset.what + ' с сервера? Это нельзя отменить.', 'Удалить')) return;
   try{ await api('/api/files/delete', {path: b.dataset.del}); loadFiles(); }catch(err){ toast(err.message); }
+};
+
+// ---------- сжатие скачанных видео ----------
+let comp = null;
+function syncComp(){
+  $('#compHint').textContent = ($('#compKeep').checked ? `Рядом появится «имя (до ${$('#compMb').value || '…'} МБ).mp4».`
+    : 'Оригинал будет заменён сжатым видео — вернуть его можно только повторным скачиванием из Telegram.')
+    + ' Если уложиться в размер нельзя, панель сожмёт максимально и покажет, сколько весит файл.';
+}
+function openComp(folder, file, size){
+  comp = {folder, name: file || null};
+  $('#compTitle').textContent = file ? 'Сжать видео' : 'Сжать видео папки';
+  $('#compWhat').textContent = file ? `${file} — сейчас ${human(size)}` : `«${folder}»: сожмутся видео больше указанного размера, остальные не изменятся.`;
+  $('#compMb').value = recall('compMb') || recall('maxMb') || '100'; $('#compKeep').checked = true;
+  $('#compErr').textContent = ''; syncComp(); show($('#compModal')); $('#compMb').focus();
+}
+$('#compMb').oninput = $('#compKeep').onchange = syncComp;
+$('#compCancel').onclick = () => show($('#compModal'), false);
+$('#compModal').onclick = e => { if(e.target === $('#compModal')) show($('#compModal'), false); };
+$('#compForm').onsubmit = async e => {
+  e.preventDefault(); $('#compErr').textContent = '';
+  if(!$('#compMb').checkValidity()){ $('#compErr').textContent = 'Укажите число от 1 до 100000 МБ'; return; }
+  store('compMb', $('#compMb').value);
+  try{
+    const r = await api('/api/compress', {...comp, max_mb: $('#compMb').value, keep: $('#compKeep').checked});
+    show($('#compModal'), false); toast(`Задание на сжатие добавлено: ${r.count} видео`); pollJobs();
+  }catch(err){ $('#compErr').textContent = err.message; }
 };
 
 // ---------- Яндекс Диск и настройки ----------
@@ -3651,10 +3974,11 @@ function autoSendNote(){ return ST.send_link ? ' (после загрузки с
 
 // ---------- задания ----------
 let JOBS = [], jobsTimer = null, openLogs = new Set(), prevActive = 0;
-const KIND = {download: '📥', upload: '☁', restore: '⤓'};
+const KIND = {download: '📥', upload: '☁', restore: '⤓', compress: '🗜'};
 const STATUS = {queued: 'в очереди', running: 'идёт', done: 'готово', error: 'ошибка', stopped: 'остановлено'};
 function jobTitle(j){
   if(j.kind === 'download') return `${j.params.chat_name} → ${j.folder}`;
+  if(j.kind === 'compress') return `Сжатие до ${j.params.max_mb} МБ: ${j.params.names.length ? j.params.names[0] + ' — ' : ''}${j.folder}`;
   if(j.kind === 'upload') return `На Яндекс Диск: ${j.folder}`;
   return `Восстановление с Диска: ${j.folder}`;
 }
@@ -3699,7 +4023,7 @@ function jobParts(j){
   if(q) body += `<div class="jsec">Ждёт своей очереди${JOBS.some(x => x.status === 'running' && x.folder === j.folder) ? ' — с этой папкой уже работает другое задание' : ''}</div>`;
   if(j.dl){
     const d = j.dl, done = d.downloaded + d.skipped + d.errors;
-    body += `<div class="jsec">Telegram: ${done} из ${d.total} · скачано ${d.downloaded} · уже были ${d.skipped}${d.compressed ? ' · сжато ' + d.compressed : ''}${d.errors ? ' · <span style="color:var(--err)">ошибок ' + d.errors + '</span>' : ''} · ${human(d.bytes)}</div>
+    body += `<div class="jsec">${j.kind === 'compress' ? `Видео: ${done} из ${d.total} · пропущено ${d.skipped}` : `Telegram: ${done} из ${d.total} · скачано ${d.downloaded} · уже были ${d.skipped}`}${d.compressed ? ' · сжато ' + d.compressed : ''}${d.errors ? ' · <span style="color:var(--err)">ошибок ' + d.errors + '</span>' : ''} · ${human(d.bytes)}</div>
       <div class="bar"><div style="width:${d.total ? Math.min(100, done / d.total * 100) : 0}%"></div></div>${run ? activeHtml(d.active) : ''}${(d.notes || []).length ? `<div class="spacewarn jnotes">${d.notes.map(n => '<div>⚠ ' + esc(noteText(n)) + '</div>').join('')}</div>` : ''}`;
   }
   if(j.ya){
@@ -3971,7 +4295,7 @@ document.addEventListener('click', async e => {
   if(rs){ e.preventDefault(); try{ await api('/api/restore', {folder: rs.dataset.restore}); toast('Задание на восстановление добавлено'); pollJobs(); }catch(err){ toast(err.message); } return; }
   const js = e.target.closest('[data-jstop]');
   if(js){ e.preventDefault(); const q = js.dataset.queued === '1';
-    if(!q && !await askConfirm('Остановить задание? Уже скачанное и загруженное сохранится, потом можно запустить снова.', 'Остановить')) return;
+    if(!q && !await askConfirm('Остановить задание? Уже сделанное сохранится, потом можно запустить снова.', 'Остановить')) return;
     try{ await api('/api/jobs/stop', {id: js.dataset.jstop}); pollJobs(); }catch(err){ toast(err.message); } return; }
   const jr = e.target.closest('[data-jretry]');
   if(jr){ e.preventDefault(); try{ await api('/api/jobs/retry', {id: jr.dataset.jretry}); toast('Задание добавлено снова'); pollJobs(); }catch(err){ toast(err.message); } return; }
