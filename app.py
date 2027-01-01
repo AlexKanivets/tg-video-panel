@@ -16,7 +16,7 @@ Telegram Video Panel — панель для пакетного скачиван
 
 # Версия панели (семантическая: исправления → 1.0.1, новые возможности → 1.1.0, несовместимые изменения → 2.0.0).
 # Меняется при каждом изменении кода; что изменилось — в CHANGELOG.md.
-VERSION = "1.7.3"
+VERSION = "1.8.0"
 
 import asyncio
 import io
@@ -330,25 +330,155 @@ def scale_filter(n):
             f"'if(gt(iw,ih),min({n},ih),-2)'")
 
 
-async def convert(src: Path, dst: Path, quality: str):
-    tmp_out = dst.with_name(dst.stem + ".conv.mp4")
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
-           "-vf", scale_filter(int(quality)),
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-           "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_out)]
+MB = 1 << 20  # как в human(): «МБ» в панели — 1024×1024 байт
+MAX_MB_LIMIT = 100_000
+SIZE_MARGIN = 0.95  # целимся чуть ниже предела: битрейт ffmpeg выдерживает не идеально
+MIN_SIDE = 360  # меньше этой короткой стороны кадр не уменьшаем
+conv_state = {"lock": None}
+
+
+def conv_lock() -> asyncio.Lock:
+    """Сжимаем по одному видео: ffmpeg и так занимает все ядра, а несколько сразу не влезут в память VPS."""
+    if conv_state["lock"] is None:
+        conv_state["lock"] = asyncio.Lock()
+    return conv_state["lock"]
+
+
+def has_ffmpeg() -> bool:
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+async def probe(src: Path) -> dict:
+    """Длительность, размер кадра, частота кадров и звук — по ним считается битрейт."""
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(src),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        _, err = await proc.communicate()
+        out, err = await proc.communicate()
     except asyncio.CancelledError:
         proc.kill()
+        raise
+    if proc.returncode != 0:
+        raise RuntimeError(err.decode(errors="ignore").strip()[-300:] or "ffprobe error")
+    d = json.loads(out)
+    streams = d.get("streams") or []
+    v = next((x for x in streams if x.get("codec_type") == "video"
+              and not (x.get("disposition") or {}).get("attached_pic")), None)
+    au = next((x for x in streams if x.get("codec_type") == "audio"), None)
+    if not v:
+        raise RuntimeError("в файле нет видеодорожки")
+
+    def num(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return 0.0
+
+    n, _, m = str(v.get("avg_frame_rate") or "0/1").partition("/")
+    fps = num(n) / (num(m) or 1)
+    return {"duration": num((d.get("format") or {}).get("duration")) or num(v.get("duration")),
+            "w": int(num(v.get("width"))), "h": int(num(v.get("height"))), "fps": fps if 1 <= fps <= 240 else 30.0,
+            "audio": bool(au), "audio_codec": (au or {}).get("codec_name"), "audio_br": num((au or {}).get("bit_rate"))}
+
+
+async def run_ffmpeg(src: Path, tmp_out: Path, args: list, duration=0, act=None):
+    """Запускает ffmpeg; при отмене и ошибке убирает недоделанный файл. Процент готовности — в act."""
+    nice = ["nice", "-n", "10"] if shutil.which("nice") else []
+    cmd = nice + ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-i", str(src),
+                  *args, "-movflags", "+faststart", str(tmp_out)]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    err_task = asyncio.create_task(proc.stderr.read())
+    try:
+        async for line in proc.stdout:
+            k, _, val = line.decode(errors="ignore").strip().partition("=")
+            if k == "out_time_us" and val.isdigit() and act is not None and duration:
+                act["done"], act["total"] = min(int(val) / 1e6, duration), duration
+        err = await err_task
+        await proc.wait()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+        err_task.cancel()
         tmp_out.unlink(missing_ok=True)
         raise
     if proc.returncode != 0:
         tmp_out.unlink(missing_ok=True)
         raise RuntimeError(err.decode(errors="ignore").strip()[-300:] or "ffmpeg error")
+
+
+def size_plan(info: dict, target: float, max_side: int = 0) -> dict:
+    """Подбирает кадр и битрейт, чтобы файл уложился в target байт. Если на исходный кадр битрейта мало,
+    кадр уменьшается ступенями до 360p; ниже минимального битрейта не опускаемся — это «сжато максимально»."""
+    total = target * 8 / info["duration"] * 0.985  # ~1,5% — служебные данные mp4
+    audio = 0
+    if info["audio"]:
+        audio = min(info["audio_br"] or 128_000, 128_000, max(48_000, total * 0.12))
+    video = total - audio
+    short, long_ = sorted((info["w"] or 1280, info["h"] or 720))
+    fps = min(info["fps"], 30)
+    top = min(short, max_side or short)
+    sides = [top] + [x for x in (1080, 720, 480, MIN_SIDE) if x < top]
+    for side in sides:
+        pixels = side * side * long_ / short * fps
+        if video >= pixels * 0.035:
+            break
+    floor = pixels * 0.015
+    return {"side": side, "fps30": info["fps"] > 31, "audio": audio, "floor": floor, "video": max(video, floor)}
+
+
+async def convert_to_size(src: Path, tmp_out: Path, limit: int, max_side: int, act: dict):
+    """Сжимает src так, чтобы получилось не больше limit байт (или насколько возможно)."""
+    info = await probe(src)
+    if info["duration"] <= 0:
+        raise RuntimeError("не удалось узнать длительность видео")
+    plan = size_plan(info, limit * SIZE_MARGIN, max_side)
+    v = plan["video"]
+    for attempt in range(3):
+        act.update(done=0, total=info["duration"], phase="convert")
+        args = ["-map", "0:v:0", "-map", "0:a:0?", "-vf",
+                scale_filter(plan["side"]) + (",fps=30" if plan["fps30"] else ""),
+                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                "-b:v", str(int(v)), "-maxrate", str(int(v * 1.5)), "-bufsize", str(int(v * 3))]
+        if info["audio"]:
+            if info["audio_codec"] == "aac" and 0 < info["audio_br"] <= plan["audio"]:
+                args += ["-c:a", "copy"]
+            else:
+                args += ["-c:a", "aac", "-b:a", str(int(plan["audio"]))] + \
+                        (["-ac", "1"] if plan["audio"] < 64_000 else ["-ac", "2"])
+        await run_ffmpeg(src, tmp_out, args, info["duration"], act)
+        size = tmp_out.stat().st_size
+        if size <= limit or v <= plan["floor"]:
+            return
+        v = max(plan["floor"], v * limit * SIZE_MARGIN / size * 0.97)  # промахнулись — ещё раз, с меньшим битрейтом
+
+
+async def convert(src: Path, dst: Path, quality: str, limit: int, act: dict):
+    """Сжатие до выбранного качества и/или до размера limit байт (0 — без предела)."""
+    tmp_out = dst.with_name(dst.stem + ".conv.mp4")
+    act.update(done=0, total=0, speed=0, phase="ждёт очереди на сжатие…")
+    try:
+        async with conv_lock():
+            side = int(quality) if quality != "original" else 0
+            act["phase"] = "convert"
+            if side:
+                try:
+                    duration = (await probe(src))["duration"]
+                except Exception:
+                    duration = 0  # без длительности просто не будет процента
+                await run_ffmpeg(src, tmp_out, ["-vf", scale_filter(side), "-c:v", "libx264", "-preset", "veryfast",
+                                                "-crf", "23", "-c:a", "aac", "-b:a", "128k"], duration, act)
+            if limit and (not side or tmp_out.stat().st_size > limit):
+                await convert_to_size(src, tmp_out, limit, side, act)
+    except BaseException:
+        tmp_out.unlink(missing_ok=True)
+        raise
+    if limit and src.stat().st_size > limit and tmp_out.stat().st_size >= src.stat().st_size:
+        tmp_out.unlink(missing_ok=True)
+        raise RuntimeError("после сжатия файл не стал меньше")
     tmp_out.replace(dst)
     src.unlink(missing_ok=True)
+
 
 
 # ---------- Яндекс Диск и отправка ссылки ----------
@@ -656,7 +786,8 @@ def jlog(j, msg):
 
 
 def fresh_dl():
-    return {"total": 0, "index": 0, "downloaded": 0, "skipped": 0, "errors": 0, "bytes": 0, "active": {}}
+    return {"total": 0, "index": 0, "downloaded": 0, "skipped": 0, "errors": 0, "bytes": 0, "active": {},
+            "compressed": 0, "notes": []}  # notes — видео, которые не удалось сжать до заданного размера
 
 
 def fresh_ya():
@@ -801,7 +932,9 @@ async def run_download(j):
     chat_id = p["chat_id"]
     c = await need_auth()
     entity = await get_entity(c, chat_id)
+    notes = (j.get("dl") or {}).get("notes") or []  # задание продолжается после перезапуска — замечания сохраняем
     dl = j["dl"] = fresh_dl()
+    dl["notes"] = notes
     dl["total"] = await count_videos(c, entity, date_from, date_to)
     period = (f"с {date_from.astimezone(tz):%d.%m.%Y}" if date_from else "с начала") + \
              f" по {date_to.astimezone(tz):%d.%m.%Y %H:%M}"
@@ -810,7 +943,10 @@ async def run_download(j):
     idx = load_index(folder)
     in_archive = set((load_archive(folder).get("files") or {}))
     quality, ext = p.get("quality", "original"), p.get("ext", "original")
-    convert_to = ".mp4" if quality != "original" and shutil.which("ffmpeg") else None
+    convert_to = ".mp4" if quality != "original" and has_ffmpeg() else None
+    limit = int(float(p.get("max_mb") or 0) * MB) if has_ffmpeg() else 0
+    if limit:
+        jlog(j, f"Видео больше {human(limit)} будут сжаты до этого размера")
     ext_override = convert_to or (ext if ext in EXT_CHOICES else None)
     oldest_first = p.get("oldest_first", True)
 
@@ -848,7 +984,7 @@ async def run_download(j):
                 taken.add(path.name)
                 await tg_slots.acquire()
                 t = asyncio.create_task(dl_one(c, j, msg, path, key, folder, idx, quality, ext, tz,
-                                               convert_to, ya_q, taken))
+                                               convert_to, limit, ya_q, taken))
                 t.add_done_callback(tg_slots.release)
                 tasks.add(t)
                 t.add_done_callback(tasks.discard)
@@ -875,7 +1011,7 @@ async def run_download(j):
         raise
 
 
-async def dl_one(c, j, msg, path, key, folder, idx, quality, ext, tz, convert_to, ya_q, taken):
+async def dl_one(c, j, msg, path, key, folder, idx, quality, ext, tz, convert_to, limit, ya_q, taken):
     dl = j["dl"]
     label = path.name
     size = msg.file.size if msg.file and msg.file.size else 0
@@ -912,10 +1048,17 @@ async def dl_one(c, j, msg, path, key, folder, idx, quality, ext, tz, convert_to
                 act["phase"] = f"↻ повтор через {d} с (попытка {attempt + 1} из 4)"
                 jlog(j, f"↻ {label}: {str(e) or type(e).__name__} — повтор через {d} с (попытка {attempt + 1} из 4)")
                 await asyncio.sleep(d)
-        if convert_to:
-            act["phase"] = "convert"
+        src_size = tmp.stat().st_size
+        too_big = bool(limit and src_size > limit)
+        if convert_to or too_big:
+            if path.suffix.lower() != ".mp4":  # после сжатия всегда mp4
+                taken.discard(path.name)
+                path = unique_path(folder, original_name(msg, tz, ".mp4"), taken)
+                taken.add(path.name)
             try:
-                await convert(tmp, path, quality)
+                await convert(tmp, path, quality if convert_to else "original", limit, act)
+                dl["compressed"] += 1
+                jlog(j, f"🗜 {path.name}: сжато, было {human(src_size)}, стало {human(path.stat().st_size)}")
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -924,6 +1067,16 @@ async def dl_one(c, j, msg, path, key, folder, idx, quality, ext, tz, convert_to
                 path = unique_path(folder, original_name(msg, tz, ext if ext in EXT_CHOICES else None), taken)
                 taken.add(path.name)
                 tmp.replace(path)
+                failed = True
+            else:
+                failed = False
+            size = path.stat().st_size
+            if limit and size > limit:
+                dl["notes"] = (dl["notes"] + [{"name": path.name, "size": size, "was": src_size, "limit": limit,
+                                               "failed": failed}])[-100:]
+                if not failed:
+                    jlog(j, f"⚠ {path.name}: сжато максимально, файл весит {human(size)} — "
+                            f"до {human(limit)} уменьшить не получилось")
         else:
             tmp.replace(path)
         idx[key] = path.name
@@ -1384,7 +1537,7 @@ async def panel_logout(request: Request):
 async def status(request: Request):
     cfg = load_config()
     out = {"version": VERSION, "configured": bool(cfg.get("api_id")), "authorized": False, "me": None,
-           "ffmpeg": bool(shutil.which("ffmpeg")), "server": SERVER,
+           "ffmpeg": has_ffmpeg(), "server": SERVER,
            "panel_auth": auth_enabled(),
            "default_folder": "" if SERVER else str(DOWNLOAD_ROOT),
            "root": str(DOWNLOAD_ROOT), "error": None}
@@ -1500,6 +1653,14 @@ async def start(request: Request):
     ext = str(b.get("ext", "original"))
     if ext != "original" and ext not in EXT_CHOICES:
         raise HTTPException(400, "Неизвестное расширение")
+    try:
+        max_mb = round(float(str(b.get("max_mb") or 0).replace(",", ".").strip() or 0), 2)
+    except ValueError:
+        raise HTTPException(400, "Размер для сжатия укажите числом, в мегабайтах")
+    if max_mb and not 1 <= max_mb <= MAX_MB_LIMIT:
+        raise HTTPException(400, f"Размер для сжатия — от 1 до {MAX_MB_LIMIT} МБ")
+    if max_mb and not has_ffmpeg():
+        raise HTTPException(400, "Для сжатия нужен ffmpeg — он не найден")
     if quality != "original":
         ext = ".mp4"  # после сжатия ffmpeg всегда получается mp4
     date_from, date_to = parse_date(b.get("date_from")), parse_date(b.get("date_to"))
@@ -1519,7 +1680,7 @@ async def start(request: Request):
         folder.mkdir(parents=True, exist_ok=True)
     except Exception as e:
         raise HTTPException(400, f"Не удалось создать папку: {e}")
-    j = new_job("download", folder, chat_id=chat_id, chat_name=name, quality=quality, ext=ext,
+    j = new_job("download", folder, chat_id=chat_id, chat_name=name, quality=quality, ext=ext, max_mb=max_mb,
                 oldest_first=bool(b.get("oldest_first", True)), tz=tz_min,
                 date_from=date_from.isoformat() if date_from else None,
                 date_to=(date_to or datetime.now(timezone.utc)).isoformat(), ya=ya_auto_enabled())
@@ -1904,7 +2065,7 @@ async def files(request: Request):
             items = [{"name": f.name, "path": f"{entry.name}/{f.name}", "size": f.stat().st_size,
                       "mtime": f.stat().st_mtime}
                      for f in sorted(entry.iterdir(), key=lambda f: f.stat().st_mtime, reverse=True)
-                     if f.is_file() and f.suffix.lower() in VIDEO_EXT]
+                     if f.is_file() and f.suffix.lower() in VIDEO_EXT and not f.name.endswith(".conv.mp4")]
             a = load_archive(entry)
             arch = None
             if a:
@@ -2496,6 +2657,7 @@ main{max-width:1100px;margin:0 auto;padding:20px 16px;display:grid;gap:18px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;min-width:0}
 .card h2{margin:0 0 4px;font-size:16px}
 .spacewarn{background:#fef3c7;color:#78350f;border:1px solid #f59e0b;border-radius:10px;padding:10px 14px;font-size:14px}
+.jnotes{margin-top:10px;max-height:180px;overflow:auto;overflow-wrap:anywhere}
 .spacewarn a{color:inherit;font-weight:600}
 @media (prefers-color-scheme: dark){.spacewarn{background:#3b2a07;color:#fde68a;border-color:#b45309}}
 .disk.low #diskText{color:var(--err);font-weight:600}
@@ -2802,9 +2964,13 @@ PAGE = r"""<!doctype html>
             <option value="new">Сначала новые</option>
           </select>
         </div>
+        <div>
+          <label for="maxMb">Сжимать файлы до, МБ</label>
+          <input type="number" id="maxMb" min="1" max="100000" step="any" inputmode="decimal" placeholder="Не сжимать">
+        </div>
       </div>
       <div class="muted" id="extHint" style="font-size:13px;margin-top:6px"></div>
-      <div class="muted hidden" id="noFfmpeg" style="font-size:13px;margin-top:6px">Для смены качества нужен ffmpeg. Он не найден, поэтому доступен только оригинал.</div>
+      <div class="muted hidden" id="noFfmpeg" style="font-size:13px;margin-top:6px">Для сжатия и смены качества нужен ffmpeg. Он не найден, поэтому доступен только оригинал.</div>
       <div class="muted" id="yaAutoStatus" style="font-size:13px;margin-top:12px"></div>
       <div class="row" style="margin-top:16px">
         <button class="primary" id="startBtn" disabled>Начать скачивание</button>
@@ -3120,7 +3286,8 @@ async function init(){
   $('#quality').value = recall('quality') || 'original';
   $('#ext').value = recall('ext') || 'original';
   $('#order').value = recall('order') || 'old';
-  if(!S.ffmpeg){ $('#quality').value='original'; $('#quality').disabled = true; show($('#noFfmpeg')); }
+  $('#maxMb').value = recall('maxMb') || '';
+  if(!S.ffmpeg){ $('#quality').value='original'; $('#quality').disabled = true; $('#maxMb').value=''; $('#maxMb').disabled = true; show($('#noFfmpeg')); }
   syncExt();
 
   show($('#keysCard'), !S.configured);
@@ -3268,20 +3435,24 @@ function syncExt(){
   if(compress) $('#ext').value = '.mp4';
   else $('#ext').value = recall('ext') || 'original';
   $('#ext').disabled = compress;
-  $('#extHint').textContent = compress
+  const mb = +$('#maxMb').value;
+  $('#extHint').textContent = (compress
     ? 'При сжатии файл всегда сохраняется в .mp4.'
-    : ($('#ext').value === 'original' ? '' : 'Видео не перекодируется — меняется только расширение в имени, качество оригинальное.');
+    : ($('#ext').value === 'original' ? '' : (mb > 0 ? 'Видео, которые не сжимаются, не перекодируются' : 'Видео не перекодируется') + ' — меняется только расширение в имени, качество оригинальное.'))
+    + (mb > 0 ? ` Видео больше ${mb} МБ будут сжаты до этого размера и сохранены в .mp4, остальные останутся как есть. Если сжать до ${mb} МБ нельзя, панель сожмёт максимально и покажет, сколько весит файл. Сжатие идёт по одному видео и может занять столько же времени, сколько длится само видео.` : '');
 }
 $('#quality').onchange = () => { store('quality', $('#quality').value); syncExt(); };
 $('#ext').onchange = () => { store('ext', $('#ext').value); syncExt(); };
+$('#maxMb').oninput = () => { store('maxMb', $('#maxMb').value); syncExt(); };
 $('#order').onchange = () => store('order', $('#order').value);
 $('#openBtn').onclick = () => api('/api/open_folder', {folder: $('#folder').value}).catch(e => toast(e.message));
 
 $('#startBtn').onclick = async () => {
   if(!selected) return;
   $('#startErr').textContent='';
+  if(!$('#maxMb').checkValidity()){ $('#startErr').textContent = 'Размер для сжатия — число от 1 до 100000 МБ (или оставьте поле пустым)'; return; }
   try{
-    await api('/api/start', {chat_id: selected.id, folder: $('#folder').value, quality: $('#quality').value,
+    await api('/api/start', {max_mb: $('#maxMb').value, chat_id: selected.id, folder: $('#folder').value, quality: $('#quality').value,
       ext: $('#ext').value, oldest_first: $('#order').value==='old', tz_offset: new Date().getTimezoneOffset(),
       date_from: period().date_from, date_to: period().date_to});
     toast('Задание добавлено' + (JOBS.some(j => j.status === 'running') ? ' в очередь' : ''));
@@ -3488,13 +3659,27 @@ function jobTitle(j){
   return `Восстановление с Диска: ${j.folder}`;
 }
 function phaseText(a){
-  if(a.phase === 'convert') return 'сжатие ffmpeg…';
+  if(a.phase === 'convert') return 'сжатие' + (a.total ? ' ' + Math.floor(a.done / a.total * 100) + '%' : '…');
   if(a.phase === 'finish') return 'Яндекс обрабатывает файл…';
   if(a.phase === 'download' || a.phase === 'upload'){
     const eta = a.speed > 0 && a.total ? ' · осталось ' + dur((a.total - a.done) / a.speed) : '';
     return `${human(a.done)} / ${human(a.total)} · ${human(a.speed)}/с${eta}`;
   }
   return a.phase;
+}
+function noteText(n){
+  return n.failed ? `${n.name}: сжать не удалось, сохранён оригинал — ${human(n.size)} (нужно было до ${human(n.limit)})`
+    : `${n.name}: сжато максимально — файл весит ${human(n.size)} (было ${human(n.was)}), до ${human(n.limit)} уменьшить не получилось`;
+}
+// всплывающее уведомление о видео, которые не удалось сжать до заданного размера (старые при открытии страницы не повторяем)
+let seenNotes = null;
+function notifyNotes(){
+  const first = seenNotes === null, fresh = [];
+  if(first) seenNotes = new Set();
+  JOBS.forEach(j => ((j.dl && j.dl.notes) || []).forEach(n => {
+    const k = j.id + '|' + n.name; if(!seenNotes.has(k)){ seenNotes.add(k); fresh.push(n); }
+  }));
+  if(!first && fresh.length) toast('⚠ ' + noteText(fresh[0]) + (fresh.length > 1 ? ` и ещё ${fresh.length - 1}` : ''), 10000);
 }
 function activeHtml(act){
   return Object.entries(act || {}).map(([n, a]) => `<div class="jact"><span>${esc(n)}</span><span class="muted">${esc(phaseText(a))}</span></div>
@@ -3514,8 +3699,8 @@ function jobParts(j){
   if(q) body += `<div class="jsec">Ждёт своей очереди${JOBS.some(x => x.status === 'running' && x.folder === j.folder) ? ' — с этой папкой уже работает другое задание' : ''}</div>`;
   if(j.dl){
     const d = j.dl, done = d.downloaded + d.skipped + d.errors;
-    body += `<div class="jsec">Telegram: ${done} из ${d.total} · скачано ${d.downloaded} · уже были ${d.skipped}${d.errors ? ' · <span style="color:var(--err)">ошибок ' + d.errors + '</span>' : ''} · ${human(d.bytes)}</div>
-      <div class="bar"><div style="width:${d.total ? Math.min(100, done / d.total * 100) : 0}%"></div></div>${run ? activeHtml(d.active) : ''}`;
+    body += `<div class="jsec">Telegram: ${done} из ${d.total} · скачано ${d.downloaded} · уже были ${d.skipped}${d.compressed ? ' · сжато ' + d.compressed : ''}${d.errors ? ' · <span style="color:var(--err)">ошибок ' + d.errors + '</span>' : ''} · ${human(d.bytes)}</div>
+      <div class="bar"><div style="width:${d.total ? Math.min(100, done / d.total * 100) : 0}%"></div></div>${run ? activeHtml(d.active) : ''}${(d.notes || []).length ? `<div class="spacewarn jnotes">${d.notes.map(n => '<div>⚠ ' + esc(noteText(n)) + '</div>').join('')}</div>` : ''}`;
   }
   if(j.ya){
     const y = j.ya, done = y.uploaded + y.skipped + y.errors, word = j.kind === 'restore' ? 'восстановлено' : 'загружено';
@@ -3566,6 +3751,7 @@ async function pollJobs(){
   let d;
   try{ d = await api('/api/jobs?logs=' + [...openLogs].join(',')); }catch(e){ jobsTimer = setTimeout(pollJobs, 4000); return; }
   JOBS = d.jobs;
+  notifyNotes();
   renderSpace(d.space);
   if(d.version && d.version !== PAGE_VERSION && $('#reloadBar').classList.contains('hidden')){
     $('#reloadBar').innerHTML = `Панель обновилась до версии ${esc(d.version)} (на этой странице — ${PAGE_VERSION}). <a href="#" onclick="location.reload();return false">Обновить страницу</a>`;
@@ -3750,9 +3936,9 @@ function setTab(t){
 }
 $('#tabs').onclick = e => { const b = e.target.closest('.tab'); if(b) setTab(b.dataset.tab); };
 
-function toast(msg){
+function toast(msg, ms = 3500){
   const t = $('#toast'); t.textContent = msg; show(t);
-  clearTimeout(toast.timer); toast.timer = setTimeout(() => show(t, false), 3500);
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => show(t, false), ms);
 }
 
 // ---------- папки на Яндекс Диске ----------
